@@ -1,0 +1,20 @@
+[package]
+name         = "crdt-core"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "Apache-2.0 OR MIT"
+authors      = ["Henrik Ma Johansson <dahankzter@gmail.com>"]
+repository   = "https://github.com/slipstreamhq/crdt-core"
+readme       = "README.md"
+description  = "Pure-Rust, runtime-agnostic #![no_std] delta-state CRDTs (GCounter, PNCounter, LWWRegister, ORSet, LWWMap) with bounded binary wire codec."
+keywords     = ["crdt", "distributed-systems", "delta-crdt", "sans-io", "no-std"]
+categories   = ["algorithms", "data-structures", "network-programming", "no-std"]
+
+[dependencies]
+
+[dev-dependencies]
+stateright = "0.31"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
