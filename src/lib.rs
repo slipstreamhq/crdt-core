@@ -784,10 +784,14 @@ impl<N: Ord> CrdtData<N> {
     }
 }
 
-fn write_gcounter<N: ReplicaIdCodec>(
+fn write_gcounter_with<N, F>(
     gc: &GCounter<N>,
     out: &mut Vec<u8>,
-) -> Result<(), CrdtCodecError> {
+    encode_id: &mut F,
+) -> Result<(), CrdtCodecError>
+where
+    F: FnMut(&N, &mut Vec<u8>) -> Result<(), CrdtCodecError>,
+{
     if gc.counts.len() > MAX_CRDT_ENTRIES {
         return Err(CrdtCodecError::LimitExceeded {
             len: gc.counts.len(),
@@ -796,7 +800,7 @@ fn write_gcounter<N: ReplicaIdCodec>(
     }
     out.extend_from_slice(&(gc.counts.len() as u32).to_le_bytes());
     for (node, &val) in &gc.counts {
-        node.encode_replica_id(out)?;
+        encode_id(node, out)?;
         out.extend_from_slice(&val.to_le_bytes());
     }
     Ok(())
@@ -814,31 +818,51 @@ fn write_bytes_u32(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), CrdtCodecError
     Ok(())
 }
 
-fn encode_opt_writer<N: ReplicaIdCodec>(
+fn encode_opt_writer_with<N, F, U>(
     writer: Option<&N>,
     out: &mut Vec<u8>,
-) -> Result<(), CrdtCodecError> {
+    encode_id: &mut F,
+    encode_unset: &mut U,
+) -> Result<(), CrdtCodecError>
+where
+    F: FnMut(&N, &mut Vec<u8>) -> Result<(), CrdtCodecError>,
+    U: FnMut(&mut Vec<u8>) -> Result<(), CrdtCodecError>,
+{
     match writer {
-        Some(w) => w.encode_replica_id(out),
-        None => N::encode_unset_replica_id(out),
+        Some(w) => encode_id(w, out),
+        None => encode_unset(out),
     }
 }
 
-/// Encodes `data` into a compact, bounds-checked binary payload.
-pub fn encode_crdt_data<N: Ord + ReplicaIdCodec>(
+/// Encodes `data` into a compact, bounds-checked binary payload using explicit
+/// replica-ID encoding closures (allowing foreign replica ID types without
+/// implementing [`ReplicaIdCodec`]).
+pub fn encode_crdt_data_with<N, F, U>(
     data: &CrdtData<N>,
     out: &mut Vec<u8>,
-) -> Result<(), CrdtCodecError> {
+    mut encode_id: F,
+    mut encode_unset: U,
+) -> Result<(), CrdtCodecError>
+where
+    N: Ord,
+    F: FnMut(&N, &mut Vec<u8>) -> Result<(), CrdtCodecError>,
+    U: FnMut(&mut Vec<u8>) -> Result<(), CrdtCodecError>,
+{
     out.push(data.kind() as u8);
     match data {
-        CrdtData::GCounter(gc) => write_gcounter(gc, out)?,
+        CrdtData::GCounter(gc) => write_gcounter_with(gc, out, &mut encode_id)?,
         CrdtData::PNCounter(pn) => {
-            write_gcounter(&pn.pos, out)?;
-            write_gcounter(&pn.neg, out)?;
+            write_gcounter_with(&pn.pos, out, &mut encode_id)?;
+            write_gcounter_with(&pn.neg, out, &mut encode_id)?;
         }
         CrdtData::LWWRegister(reg) => {
             out.extend_from_slice(&reg.timestamp.to_le_bytes());
-            encode_opt_writer(reg.writer.as_ref(), out)?;
+            encode_opt_writer_with(
+                reg.writer.as_ref(),
+                out,
+                &mut encode_id,
+                &mut encode_unset,
+            )?;
             match &reg.value {
                 None => out.push(0),
                 Some(v) => {
@@ -865,13 +889,13 @@ pub fn encode_crdt_data<N: Ord + ReplicaIdCodec>(
                 write_bytes_u32(item, out)?;
                 out.extend_from_slice(&(dots.len() as u32).to_le_bytes());
                 for (node, seq) in dots {
-                    node.encode_replica_id(out)?;
+                    encode_id(node, out)?;
                     out.extend_from_slice(&seq.to_le_bytes());
                 }
             }
             out.extend_from_slice(&(set.tombstones.len() as u32).to_le_bytes());
             for (node, seq) in &set.tombstones {
-                node.encode_replica_id(out)?;
+                encode_id(node, out)?;
                 out.extend_from_slice(&seq.to_le_bytes());
             }
         }
@@ -886,7 +910,12 @@ pub fn encode_crdt_data<N: Ord + ReplicaIdCodec>(
             for (k, reg) in &map.entries {
                 write_bytes_u32(k, out)?;
                 out.extend_from_slice(&reg.timestamp.to_le_bytes());
-                encode_opt_writer(reg.writer.as_ref(), out)?;
+                encode_opt_writer_with(
+                    reg.writer.as_ref(),
+                    out,
+                    &mut encode_id,
+                    &mut encode_unset,
+                )?;
                 match &reg.value {
                     None => out.push(0),
                     Some(None) => out.push(1),
@@ -899,6 +928,19 @@ pub fn encode_crdt_data<N: Ord + ReplicaIdCodec>(
         }
     }
     Ok(())
+}
+
+/// Encodes `data` into a compact, bounds-checked binary payload.
+pub fn encode_crdt_data<N: Ord + ReplicaIdCodec>(
+    data: &CrdtData<N>,
+    out: &mut Vec<u8>,
+) -> Result<(), CrdtCodecError> {
+    encode_crdt_data_with(
+        data,
+        out,
+        |node, buf| node.encode_replica_id(buf),
+        N::encode_unset_replica_id,
+    )
 }
 
 struct CrdtCursor<'a> {
@@ -935,8 +977,11 @@ impl<'a> CrdtCursor<'a> {
         ]))
     }
 
-    fn read_replica_id<N: ReplicaIdCodec>(&mut self) -> Result<N, CrdtCodecError> {
-        N::decode_replica_id(self.bytes, &mut self.pos)
+    fn read_replica_id_with<N, F>(&mut self, decode_id: &mut F) -> Result<N, CrdtCodecError>
+    where
+        F: FnMut(&[u8], &mut usize) -> Result<N, CrdtCodecError>,
+    {
+        decode_id(self.bytes, &mut self.pos)
     }
 
     fn read_bytes_u32(&mut self) -> Result<Vec<u8>, CrdtCodecError> {
@@ -950,9 +995,13 @@ impl<'a> CrdtCursor<'a> {
         Ok(self.read_exact(len)?.to_vec())
     }
 
-    fn read_gcounter<N: Copy + Ord + ReplicaIdCodec>(
+    fn read_gcounter_with<N: Copy + Ord, F>(
         &mut self,
-    ) -> Result<GCounter<N>, CrdtCodecError> {
+        decode_id: &mut F,
+    ) -> Result<GCounter<N>, CrdtCodecError>
+    where
+        F: FnMut(&[u8], &mut usize) -> Result<N, CrdtCodecError>,
+    {
         let count = self.read_u32()? as usize;
         if count > MAX_CRDT_ENTRIES {
             return Err(CrdtCodecError::LimitExceeded {
@@ -962,7 +1011,7 @@ impl<'a> CrdtCursor<'a> {
         }
         let mut counts = BTreeMap::new();
         for _ in 0..count {
-            let node: N = self.read_replica_id()?;
+            let node: N = self.read_replica_id_with(decode_id)?;
             let val = self.read_u64()?;
             let entry = counts.entry(node).or_insert(0);
             if val > *entry {
@@ -988,22 +1037,28 @@ pub const fn validate_crdt_kind_tag(tag: u8) -> Result<CrdtKind, CrdtCodecError>
     }
 }
 
-/// Decodes and strictly validates a binary [`CrdtData`] payload produced by [`encode_crdt_data`].
-pub fn decode_crdt_data<N: Copy + Ord + ReplicaIdCodec>(
+/// Decodes and strictly validates a binary [`CrdtData`] payload produced by
+/// [`encode_crdt_data_with`] using an explicit replica-ID decoder closure.
+pub fn decode_crdt_data_with<N, F>(
     bytes: &[u8],
-) -> Result<CrdtData<N>, CrdtCodecError> {
+    mut decode_id: F,
+) -> Result<CrdtData<N>, CrdtCodecError>
+where
+    N: Copy + Ord,
+    F: FnMut(&[u8], &mut usize) -> Result<N, CrdtCodecError>,
+{
     let mut cur = CrdtCursor::new(bytes);
     let kind = validate_crdt_kind_tag(cur.read_u8()?)?;
     let data = match kind {
-        CrdtKind::GCounter => CrdtData::GCounter(cur.read_gcounter()?),
+        CrdtKind::GCounter => CrdtData::GCounter(cur.read_gcounter_with(&mut decode_id)?),
         CrdtKind::PNCounter => {
-            let pos = cur.read_gcounter()?;
-            let neg = cur.read_gcounter()?;
+            let pos = cur.read_gcounter_with(&mut decode_id)?;
+            let neg = cur.read_gcounter_with(&mut decode_id)?;
             CrdtData::PNCounter(PNCounter { pos, neg })
         }
         CrdtKind::LWWRegister => {
             let timestamp = cur.read_u64()?;
-            let writer: N = cur.read_replica_id()?;
+            let writer: N = cur.read_replica_id_with(&mut decode_id)?;
             let reg = match cur.read_u8()? {
                 0 => LWWRegister::new(),
                 1 => LWWRegister {
@@ -1042,7 +1097,7 @@ pub fn decode_crdt_data<N: Copy + Ord + ReplicaIdCodec>(
                 }
                 let mut item_dots = BTreeSet::new();
                 for _ in 0..dot_count {
-                    let node: N = cur.read_replica_id()?;
+                    let node: N = cur.read_replica_id_with(&mut decode_id)?;
                     let seq = cur.read_u64()?;
                     let dot = (node, seq);
                     item_dots.insert(dot);
@@ -1059,7 +1114,7 @@ pub fn decode_crdt_data<N: Copy + Ord + ReplicaIdCodec>(
                 });
             }
             for _ in 0..tomb_count {
-                let node: N = cur.read_replica_id()?;
+                let node: N = cur.read_replica_id_with(&mut decode_id)?;
                 let seq = cur.read_u64()?;
                 let dot = (node, seq);
                 set.tombstones.insert(dot);
@@ -1083,7 +1138,7 @@ pub fn decode_crdt_data<N: Copy + Ord + ReplicaIdCodec>(
             for _ in 0..count {
                 let k = cur.read_bytes_u32()?;
                 let timestamp = cur.read_u64()?;
-                let writer: N = cur.read_replica_id()?;
+                let writer: N = cur.read_replica_id_with(&mut decode_id)?;
                 let reg = match cur.read_u8()? {
                     0 => LWWRegister::new(),
                     1 => LWWRegister {
@@ -1113,6 +1168,13 @@ pub fn decode_crdt_data<N: Copy + Ord + ReplicaIdCodec>(
         return Err(CrdtCodecError::TrailingBytes(cur.remaining()));
     }
     Ok(data)
+}
+
+/// Decodes and strictly validates a binary [`CrdtData`] payload produced by [`encode_crdt_data`].
+pub fn decode_crdt_data<N: Copy + Ord + ReplicaIdCodec>(
+    bytes: &[u8],
+) -> Result<CrdtData<N>, CrdtCodecError> {
+    decode_crdt_data_with(bytes, N::decode_replica_id)
 }
 
 #[cfg(kani)]
